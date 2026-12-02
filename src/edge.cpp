@@ -253,9 +253,10 @@ void setup() {
     BLEDevice::getAdvertising()->start();
     Serial.println("[BLE] Siap menerima konfigurasi via nRF Connect.");
 
-    // Init painlessMesh (Modul 10)
+    // Init painlessMesh (Modul 10) - samakan dengan channel hotspot Gateway (G-X = Channel 11)
+    int meshChannel = 11;
     mesh.setDebugMsgTypes(ERROR | STARTUP);
-    mesh.init(MESH_PREFIX, MESH_PASSWORD, &userScheduler, MESH_PORT);
+    mesh.init(MESH_PREFIX, MESH_PASSWORD, &userScheduler, MESH_PORT, WIFI_AP_STA, meshChannel);
 
     // Pin Tasks ke Core berbeda (Modul 1)
     xTaskCreatePinnedToCore(MeshCommTask, "MeshCommTask", 6144, NULL, 2, NULL, 0); // Core 0

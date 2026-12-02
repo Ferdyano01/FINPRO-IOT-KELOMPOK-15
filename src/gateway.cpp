@@ -17,8 +17,10 @@ class PubSubClient {
 public:
     explicit PubSubClient(WiFiClient&) {}
     void setServer(const char*, int) {}
+    void setCallback(void (*)(char*, uint8_t*, unsigned int)) {}
     bool connected() const { return false; }
     bool connect(const char*) { return false; }
+    bool subscribe(const char*) { return false; }
     void loop() {}
     bool publish(const char*, const char*) { return false; }
 };
@@ -183,12 +185,14 @@ private:
 #define BUTTON_PIN 14     // P14 (Push Button Mute/Ack)
 
 // --- KREDENSIAL WIFI, MQTT, WEBHOOK ---
-const char* WIFI_SSID     = "NAMA_HOTSPOT_HP";
-const char* WIFI_PASS     = "PASSWORD_HOTSPOT";
-const char* MQTT_BROKER   = "broker.hivemq.com";
-const int   MQTT_PORT     = 1883;
-const char* MQTT_TOPIC    = "coolmesh/ui/telemetry";
-const char* WEBHOOK_URL   = ""; // Opsional: isi URL Discord Webhook jika ingin notif
+const char* WIFI_SSID     = "G-X";
+const char* WIFI_PASS     = "pemenang";
+const char* MQTT_BROKER     = "broker.hivemq.com";
+const int   MQTT_PORT       = 1883;
+const char* MQTT_TOPIC      = "coolmesh/ui/telemetry";
+const char* MQTT_CTRL_TOPIC = "coolmesh/ui/control";
+const char* DASHBOARD_URL   = "http://10.188.3.226:5000/api/telemetry"; // IP laptop Flask di hotspot G-X
+const char* WEBHOOK_URL     = ""; // Opsional: isi URL Discord Webhook jika ingin notif
 
 // --- KONFIGURASI MESH ---
 #define MESH_PREFIX   "CoolMeshNet"
@@ -219,7 +223,36 @@ SemaphoreHandle_t alarmBinarySem;
 // --- MODUL 5: ONE-SHOT TIMER MASA TENGGANG PINTU (10 DETIK) ---
 TimerHandle_t doorGraceTimer;
 volatile bool doorAlarmTriggered = false;
+volatile bool buzzerMutedState = false;
+volatile bool remoteMuteRequested = false;
+volatile uint32_t lastEdgeHeap = 0;
+volatile uint32_t lastMeshRxMs = 0;
 bool oledReady = false;
+
+void applyControlPayload(const char* jsonStr) {
+    StaticJsonDocument<128> ctrl;
+    if (deserializeJson(ctrl, jsonStr) == DeserializationError::Ok) {
+        if (ctrl.containsKey("fan_override")) {
+            bool overrideVal = ctrl["fan_override"].as<bool>();
+            if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50))) {
+                sysState.fanManualOverride = overrideVal;
+                xSemaphoreGive(stateMutex);
+            }
+        }
+        if (ctrl.containsKey("mute") && ctrl["mute"].as<bool>()) {
+            remoteMuteRequested = true;
+        }
+    }
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+    if (length == 0 || length >= 128) return;
+    char buf[128];
+    memcpy(buf, payload, length);
+    buf[length] = '\0';
+    Serial.printf("[MQTT RX %s] %s\n", topic, buf);
+    applyControlPayload(buf);
+}
 
 void doorGraceCallback(TimerHandle_t xTimer) {
     if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50))) {
@@ -253,6 +286,10 @@ void receivedCallback(uint32_t from, String &msg) {
             sysState.hum   = doc["hum"] | sysState.hum;
             sysState.doorOpen = (doc["door"] | (prevDoor ? 1 : 0)) == 1;
             sysState.limit = doc["limit"] | sysState.limit;
+            if (doc.containsKey("heap")) {
+                lastEdgeHeap = doc["heap"].as<uint32_t>();
+            }
+            lastMeshRxMs = millis();
 
             // Logika One-Shot Timer pintu terbuka
             if (sysState.doorOpen && !prevDoor) {
@@ -299,13 +336,14 @@ void DisplayTask(void *pvParameters) {
 
 // --- TASK 2 (CORE 1): AKTUATOR RELAY, BUZZER, & TOMBOL MUTE ---
 void ActuatorTask(void *pvParameters) {
-    bool buzzerMuted = false;
-
     for (;;) {
-        // Cek tombol fisik (Active LOW) untuk mute buzzer
-        if (digitalRead(BUTTON_PIN) == LOW && !buzzerMuted) {
-            buzzerMuted = true;
-            Serial.println("[Button] Buzzer di-mute oleh petugas.");
+        // Cek tombol fisik (Active LOW) atau permintaan mute dari Dashboard
+        if ((digitalRead(BUTTON_PIN) == LOW || remoteMuteRequested) && !buzzerMutedState) {
+            buzzerMutedState = true;
+            remoteMuteRequested = false;
+            Serial.println("[Actuator] Buzzer di-mute.");
+        } else {
+            remoteMuteRequested = false;
         }
 
         SystemState_t local;
@@ -319,7 +357,7 @@ void ActuatorTask(void *pvParameters) {
 
         // Reset status mute jika kondisi kembali normal
         if (!emergency) {
-            buzzerMuted = false;
+            buzzerMutedState = false;
         }
 
         // Kontrol Relay (sesuaikan HIGH/LOW jika modul relay kamu Active-LOW)
@@ -330,7 +368,7 @@ void ActuatorTask(void *pvParameters) {
         }
 
         // Kontrol Buzzer
-        if (emergency && !buzzerMuted) {
+        if (emergency && !buzzerMutedState) {
             digitalWrite(BUZZER_PIN, HIGH);
         } else {
             digitalWrite(BUZZER_PIN, LOW);
@@ -340,7 +378,7 @@ void ActuatorTask(void *pvParameters) {
     }
 }
 
-// --- TASK 3 (CORE 0): MESH + WIFI + MQTT + BLYNK ---
+// --- TASK 3 (CORE 0): MESH + WIFI + MQTT + BLYNK + DASHBOARD ---
 void CloudMeshTask(void *pvParameters) {
     uint32_t lastPublish = 0;
     uint32_t lastMqttRetry = 0;
@@ -352,7 +390,9 @@ void CloudMeshTask(void *pvParameters) {
             Blynk.run();
             if (!mqttClient.connected() && (millis() - lastMqttRetry > 5000)) {
                 lastMqttRetry = millis();
-                mqttClient.connect(mqttClientId.c_str());
+                if (mqttClient.connect(mqttClientId.c_str())) {
+                    mqttClient.subscribe(MQTT_CTRL_TOPIC);
+                }
             }
             if (mqttClient.connected()) {
                 mqttClient.loop();
@@ -371,18 +411,48 @@ void CloudMeshTask(void *pvParameters) {
                 Blynk.virtualWrite(V1, local.hum);
                 Blynk.virtualWrite(V2, local.doorOpen ? 1 : 0);
 
-                // Publish JSON ke MQTT untuk Node-RED
-                if (mqttClient.connected()) {
-                    StaticJsonDocument<256> out;
-                    out["temp"] = local.temp;
-                    out["hum"]  = local.hum;
-                    out["door"] = local.doorOpen ? 1 : 0;
-                    out["alarm"] = (local.temp > local.limit || doorAlarmTriggered) ? 1 : 0;
+                bool overheat = (local.temp > local.limit);
+                bool relayOn = overheat || local.fanManualOverride;
+                bool alarmOn = overheat || doorAlarmTriggered;
+                uint32_t meshAgeMs = lastMeshRxMs > 0 ? (millis() - lastMeshRxMs) : 999999;
 
-                    char buffer[256];
-                    serializeJson(out, buffer);
+                StaticJsonDocument<384> out;
+                out["node"]         = "EDGE_01";
+                out["temp"]         = local.temp;
+                out["hum"]          = local.hum;
+                out["door"]         = local.doorOpen ? 1 : 0;
+                out["limit"]        = local.limit;
+                out["relay"]        = relayOn ? 1 : 0;
+                out["fan_override"] = local.fanManualOverride ? 1 : 0;
+                out["alarm"]        = alarmOn ? 1 : 0;
+                out["muted"]        = buzzerMutedState ? 1 : 0;
+                out["heap"]         = lastEdgeHeap;
+                out["cpu_mhz"]      = (local.doorOpen || overheat) ? 240 : 80;
+                out["rssi"]         = WiFi.RSSI();
+                out["mesh_online"]  = (lastMeshRxMs > 0 && meshAgeMs < 15000) ? 1 : 0;
+
+                char buffer[384];
+                serializeJson(out, buffer);
+
+                // 1. Publish JSON ke MQTT (HiveMQ)
+                if (mqttClient.connected()) {
                     mqttClient.publish(MQTT_TOPIC, buffer);
                     Serial.printf("[MQTT TX] %s\n", buffer);
+                }
+
+                // 2. Kirim JSON ke Flask Dashboard lokal via HTTP POST
+                if (strlen(DASHBOARD_URL) > 0) {
+                    HTTPClient http;
+                    http.setTimeout(600);
+                    if (http.begin(DASHBOARD_URL)) {
+                        http.addHeader("Content-Type", "application/json");
+                        int code = http.POST((uint8_t*)buffer, strlen(buffer));
+                        if (code == 200) {
+                            String resp = http.getString();
+                            applyControlPayload(resp.c_str());
+                        }
+                        http.end();
+                    }
                 }
             }
         }
@@ -412,6 +482,7 @@ void setup() {
     // Koneksi Wi-Fi & Blynk (Modul 7 & 9)
     Blynk.config(BLYNK_AUTH_TOKEN);
     mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+    mqttClient.setCallback(mqttCallback);
 
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     int retry = 0;
@@ -422,10 +493,11 @@ void setup() {
     }
     if (WiFi.status() == WL_CONNECTED) {
         Serial.println("\n[WiFi] Terhubung! IP: " + WiFi.localIP().toString());
+        Serial.printf("[WiFi] Channel: %d\n", WiFi.channel());
     }
 
     // Init Mesh pada channel yang sama dengan Wi-Fi router (Modul 10)
-    int wifiChannel = WiFi.channel() > 0 ? WiFi.channel() : 1;
+    int wifiChannel = WiFi.channel() > 0 ? WiFi.channel() : 11;
     mesh.setDebugMsgTypes(ERROR | STARTUP);
     mesh.init(MESH_PREFIX, MESH_PASSWORD, &userScheduler, MESH_PORT, WIFI_AP_STA, wifiChannel);
     mesh.stationManual(WIFI_SSID, WIFI_PASS);
