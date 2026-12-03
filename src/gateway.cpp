@@ -48,7 +48,12 @@ static BlynkFallback Blynk;
 #endif
 #include <HTTPClient.h>
 
-// OLED-SSD1306 minimal I2C implementation (tidak bergantung pada Adafruit libraries).
+// Gunakan Adafruit_GFX + Adafruit_SSD1306 jika tersedia, atau fallback minimal I2C.
+#if __has_include(<Adafruit_GFX.h>) && __has_include(<Adafruit_SSD1306.h>)
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+using SSD1306Display = Adafruit_SSD1306;
+#else
 #define SSD1306_SWITCHCAPVCC 0x01
 #define SSD1306_WHITE 1
 
@@ -85,6 +90,18 @@ public:
     void setTextSize(uint8_t size) { textSize_ = size < 1 ? 1 : size; }
     void setTextColor(uint8_t) {}
     void setCursor(uint8_t x, uint8_t y) { cursorX_ = x; cursorY_ = y; }
+    void drawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t /*color*/) {
+        int16_t dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+        int16_t dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+        int16_t err = dx + dy;
+        for (;;) {
+            setPixel((uint16_t)x0, (uint16_t)y0);
+            if (x0 == x1 && y0 == y1) break;
+            int16_t e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
 
     void println(const char* text) {
         print(text);
@@ -176,6 +193,7 @@ private:
         return font[0];
     }
 };
+#endif
 
 // --- PINOUT NODE 2 ---
 #define OLED_SDA 21       // P21
@@ -304,6 +322,41 @@ void receivedCallback(uint32_t from, String &msg) {
 }
 
 // --- TASK 1 (CORE 1): DISPLAY OLED I2C ---
+void updateOLEDDisplay(float temp, float hum, float maxTemp, bool doorOpen, bool relayOn, bool alarmActive, bool buzzerMuted, bool meshOnline) {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+
+    // Baris 1 (Area Kuning Atas, Y=0..15): Judul & Status Mesh
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print("COOLMESH");
+    display.setCursor(80, 0);
+    display.print(meshOnline ? "[ONLINE]" : "[OFFLINE]");
+    display.drawLine(0, 12, 127, 12, SSD1306_WHITE);
+
+    // Baris 2 (Area Biru, Y=18): Suhu & Kelembapan (1 angka di belakang koma)
+    display.setTextSize(1);
+    display.setCursor(0, 18);
+    display.printf("Temp: %.1f C (Max:%.0f)", temp, maxTemp);
+
+    display.setCursor(0, 30);
+    display.printf("Hum : %.1f %%", hum);
+
+    // Baris 3 (Area Biru, Y=42): Status Pintu & Kipas
+    display.setCursor(0, 42);
+    display.printf("Pintu: %s", doorOpen ? "TERBUKA!" : "Tertutup");
+
+    // Baris 4 (Area Biru, Y=54): Status Relay/Kipas & Alarm
+    display.setCursor(0, 54);
+    if (alarmActive) {
+        display.printf("Fan:%s | %s", relayOn ? "ON" : "OFF", buzzerMuted ? "MUTED" : "ALARM!");
+    } else {
+        display.printf("Fan:%s | Sistem Aman", relayOn ? "ON" : "OFF");
+    }
+
+    display.display();
+}
+
 void DisplayTask(void *pvParameters) {
     for (;;) {
         SystemState_t local;
@@ -312,22 +365,13 @@ void DisplayTask(void *pvParameters) {
             xSemaphoreGive(stateMutex);
         }
 
+        bool relayOn = (local.temp > local.limit || local.fanManualOverride);
+        bool alarmActive = (local.temp > local.limit || doorAlarmTriggered);
+        bool muted = buzzerMutedState;
+        bool meshOnline = (lastMeshRxMs > 0 && (millis() - lastMeshRxMs) < 15000);
+
         if (oledReady && xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(200))) {
-            display.clearDisplay();
-            display.setTextSize(1);
-            display.setTextColor(SSD1306_WHITE);
-            display.setCursor(0, 0);
-            display.println("== COOLMESH RTOS ==");
-            display.printf("Temp : %.1f C (Max %.0f)\n", local.temp, local.limit);
-            display.printf("Hum  : %.1f %%\n", local.hum);
-            display.printf("Pintu: %s\n", local.doorOpen ? "TERBUKA!" : "Tertutup");
-            display.printf("Relay: %s\n", (local.temp > local.limit || local.fanManualOverride) ? "ON" : "OFF");
-            if (doorAlarmTriggered || local.temp > local.limit) {
-                display.println("STATUS: [!] DARURAT");
-            } else {
-                display.println("STATUS: AMAN");
-            }
-            display.display();
+            updateOLEDDisplay(local.temp, local.hum, local.limit, local.doorOpen, relayOn, alarmActive, muted, meshOnline);
             xSemaphoreGive(i2cMutex);
         }
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -360,12 +404,9 @@ void ActuatorTask(void *pvParameters) {
             buzzerMutedState = false;
         }
 
-        // Kontrol Relay (sesuaikan HIGH/LOW jika modul relay kamu Active-LOW)
-        if (overheat || local.fanManualOverride) {
-            digitalWrite(RELAY_PIN, HIGH);
-        } else {
-            digitalWrite(RELAY_PIN, LOW);
-        }
+        bool relayOn = (overheat || local.fanManualOverride);
+        // Kontrol Relay Active-LOW (LOW = menyala, HIGH = mati)
+        digitalWrite(RELAY_PIN, relayOn ? LOW : HIGH);
 
         // Kontrol Buzzer
         if (emergency && !buzzerMutedState) {
@@ -465,7 +506,7 @@ void setup() {
     pinMode(RELAY_PIN, OUTPUT);
     pinMode(BUZZER_PIN, OUTPUT);
     pinMode(BUTTON_PIN, INPUT_PULLUP);
-    digitalWrite(RELAY_PIN, LOW);
+    digitalWrite(RELAY_PIN, HIGH); // Posisi awal mati untuk relay Active-LOW
     digitalWrite(BUZZER_PIN, LOW);
 
     Wire.begin(OLED_SDA, OLED_SCL);
